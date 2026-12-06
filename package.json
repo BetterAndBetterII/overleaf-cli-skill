@@ -1,0 +1,18 @@
+{
+  "name": "@local/overleaf-cli",
+  "version": "0.1.0",
+  "private": true,
+  "license": "MIT",
+  "description": "Session-authenticated CLI for Overleaf projects",
+  "bin": {
+    "overleaf": "scripts/overleaf.js"
+  },
+  "scripts": {
+    "test": "node --test scripts/overleaf.test.js"
+  },
+  "dependencies": {
+    "diff-match-patch": "^1.0.5",
+    "socket.io-client": "github:overleaf/socket.io-client#0.9.17-overleaf-5",
+    "ws": "^8.18.3"
+  }
+}

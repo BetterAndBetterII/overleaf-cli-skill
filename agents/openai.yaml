@@ -1,0 +1,4 @@
+interface:
+  display_name: "Overleaf CLI"
+  short_description: "Safely edit Overleaf projects and Review comments"
+  default_prompt: "Use $overleaf to pull the latest remote document first, merge only intended changes, then safely write with checkpoints and comment-preserving verification."

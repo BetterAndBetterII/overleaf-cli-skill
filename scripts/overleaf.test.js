@@ -8,6 +8,9 @@ const test = require('node:test')
 const DiffMatchPatch = require('diff-match-patch')
 const {
   buildCommentReplacementUpdate,
+  buildCompileRequest,
+  projectSettings,
+  setRootDocument,
   buildDocumentHash,
   buildTextPlan,
   buildTextOperations,
@@ -328,3 +331,104 @@ test('compile artifact downloader writes CDN bytes without frontend cookies', as
   assert.equal(request.init.headers, undefined)
   assert.match(request.url, /enable_pdf_caching=true/)
 })
+
+const SAMPLE_PROJECT = {
+  _id: 'p1',
+  rootDoc_id: 'd1',
+  compiler: 'pdflatex',
+  imageName: 'texlive-full:2026.1',
+  spellCheckLanguage: 'en_US',
+  rootFolder: [{
+    _id: 'root',
+    folders: [{ _id: 'f1', name: 'sections', folders: [], docs: [{ _id: 'd3', name: 'intro.tex' }], fileRefs: [] }],
+    docs: [{ _id: 'd1', name: 'main.tex' }, { _id: 'd2', name: 'CameraReady.tex' }],
+    fileRefs: [{ _id: 'b1', name: 'fig.pdf' }],
+  }],
+}
+
+test('compile request omits rootResourcePath unless --root is given', () => {
+  const body = buildCompileRequest({})
+  assert.equal('rootResourcePath' in body, false)
+  assert.deepEqual(body, { check: 'silent', draft: false, incrementalCompilesEnabled: true, stopOnFirstError: false })
+  assert.equal(buildCompileRequest({ root: 'CameraReady.tex' }).rootResourcePath, 'CameraReady.tex')
+  assert.equal(buildCompileRequest({ root: 'sections/intro.tex', draft: true }).draft, true)
+})
+
+test('project settings come from the joinProject record and resolve the main document path', () => {
+  assert.deepEqual(projectSettings(SAMPLE_PROJECT), {
+    compiler: 'pdflatex',
+    rootDoc_id: 'd1',
+    rootDocPath: 'main.tex',
+    spellCheckLanguage: 'en_US',
+    imageName: 'texlive-full:2026.1',
+  })
+  assert.equal(projectSettings({ ...SAMPLE_PROJECT, rootDoc_id: 'd3' }).rootDocPath, 'sections/intro.tex')
+  assert.equal(projectSettings({ ...SAMPLE_PROJECT, rootDoc_id: undefined }).rootDocPath, null)
+})
+
+function fakeRootDocServer(initialRoot, { ignoreUpdates = false } = {}) {
+  const state = { rootDoc_id: initialRoot, posts: [] }
+  const client = {
+    async post(route, body) {
+      state.posts.push({ route, body })
+      if (!ignoreUpdates && body.rootDocId) state.rootDoc_id = body.rootDocId
+      return {}
+    },
+  }
+  const socketFactory = () => ({
+    async connect() { return { ...SAMPLE_PROJECT, rootDoc_id: state.rootDoc_id } },
+    close() {},
+  })
+  return { state, client, socketFactory }
+}
+
+test('set-root posts the resolved doc id and verifies it by reading the project back', async () => {
+  const { state, client, socketFactory } = fakeRootDocServer('d1')
+  const result = await setRootDocument(client, 'p1', 'CameraReady.tex', socketFactory)
+  assert.deepEqual(state.posts, [{ route: 'project/p1/settings', body: { rootDocId: 'd2' } }])
+  assert.deepEqual(result, { projectId: 'p1', rootDocPath: 'CameraReady.tex', rootDoc_id: 'd2', verified: true })
+})
+
+test('set-root fails loudly when Overleaf does not apply the change', async () => {
+  const { client, socketFactory } = fakeRootDocServer('d1', { ignoreUpdates: true })
+  await assert.rejects(setRootDocument(client, 'p1', 'CameraReady.tex', socketFactory), /still reports main\.tex/)
+})
+
+test('set-root rejects missing paths and non-document entities before posting', async () => {
+  const { state, client, socketFactory } = fakeRootDocServer('d1')
+  await assert.rejects(setRootDocument(client, 'p1', 'missing.tex', socketFactory), /does not exist/)
+  await assert.rejects(setRootDocument(client, 'p1', 'fig.pdf', socketFactory), /expected doc/)
+  await assert.rejects(setRootDocument(client, 'p1', 'sections', socketFactory), /expected doc/)
+  assert.equal(state.posts.length, 0)
+})
+
+test('set-root retries a transient read-back failure instead of reporting a false error', async () => {
+  const { state, client } = fakeRootDocServer('d1')
+  let connects = 0
+  const socketFactory = () => ({
+    async connect() {
+      connects += 1
+      if (connects === 2) throw new Error('Client network socket disconnected before secure TLS connection was established')
+      return { ...SAMPLE_PROJECT, rootDoc_id: state.rootDoc_id }
+    },
+    close() {},
+  })
+  const result = await setRootDocument(client, 'p1', 'CameraReady.tex', socketFactory, 1)
+  assert.equal(result.verified, true)
+  assert.equal(connects, 3)
+})
+
+test('set-root says the update was sent when read-back keeps failing', async () => {
+  const { client } = fakeRootDocServer('d1')
+  let connects = 0
+  const socketFactory = () => ({
+    async connect() {
+      connects += 1
+      if (connects > 1) throw new Error('socket down')
+      return SAMPLE_PROJECT
+    },
+    close() {},
+  })
+  await assert.rejects(setRootDocument(client, 'p1', 'CameraReady.tex', socketFactory, 1), /was sent but could not be verified: socket down/)
+})
+

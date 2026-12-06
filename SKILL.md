@@ -134,6 +134,15 @@ Require `--yes` for deleting messages or threads. Read comments again after a mu
 
 ## Compile and inspect history
 
+Without `--root`, compiles use the project's main document. Check or change it with:
+
+```bash
+overleaf settings get PROJECT --pretty          # compiler, rootDocPath, imageName, spellCheckLanguage
+overleaf settings set-root PROJECT main.tex     # sets the main document and verifies it by reading it back
+```
+
+`--root` overrides the main document for a single compile only.
+
 ```bash
 overleaf compile run PROJECT --root main.tex
 overleaf compile download PROJECT --output paper.pdf

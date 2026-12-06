@@ -117,7 +117,7 @@ overleaf comment list PROJECT --include-resolved --pretty
 overleaf compile run PROJECT --pretty
 ```
 
-Use the project's configured root by default. Pass `--root` only after confirming the exact root path from project settings.
+Use the project's configured root by default. Pass `--root` only after confirming the exact root path with `overleaf settings get PROJECT` (`rootDocPath`).
 
 Acceptance criteria:
 

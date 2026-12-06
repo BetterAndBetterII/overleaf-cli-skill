@@ -30,7 +30,7 @@ Exit code `2` means authentication failed. Other command or protocol failures us
 | `compile` | `run`, `download`, `log`, `stop`, `clean` |
 | `history` | `current`, `checkpoint`, `list`, `labels`, `label-create`, `label-delete`, `download`, `revert-file`, `revert-project` |
 | `chat` | `list`, `send` |
-| `settings` | `get`, `set` |
+| `settings` | `get`, `set-root`, `set` |
 | `tag` | `list`, `create`, `rename`, `delete`, `add-project`, `remove-project` |
 
 Project selectors use IDs or exact names. File selectors use exact project-relative paths.

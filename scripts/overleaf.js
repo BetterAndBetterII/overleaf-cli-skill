@@ -796,14 +796,20 @@ async function downloadCompileArtifact(client, compile, artifactPath, outputPath
   return { artifact: artifactPath, ...written }
 }
 
-async function runCompile(client, projectId, options) {
-  return client.post(`project/${projectId}/compile?auto_compile=true`, {
+function buildCompileRequest(options) {
+  const body = {
     check: 'silent',
     draft: options.draft === true,
     incrementalCompilesEnabled: true,
-    rootResourcePath: options.root || null,
     stopOnFirstError: options['stop-on-first-error'] === true,
-  })
+  }
+  // overleaf.com rejects `rootResourcePath: null`; omit it so the project's main document is used.
+  if (options.root !== undefined) body.rootResourcePath = parseProjectPath(options.root)
+  return body
+}
+
+async function runCompile(client, projectId, options) {
+  return client.post(`project/${projectId}/compile?auto_compile=true`, buildCompileRequest(options))
 }
 
 function objectId() {
@@ -1493,17 +1499,76 @@ async function commandChat(client, action, args, options) {
   throw new CliError('Unknown chat action.')
 }
 
+// The editor page no longer exposes these values as meta tags; the joinProject record does.
+function projectSettings(project) {
+  const tree = flattenProject(project)
+  const rootDoc = tree.entities.find(item => item.type === 'doc' && item.id === project.rootDoc_id)
+  return {
+    compiler: project.compiler,
+    rootDoc_id: project.rootDoc_id || null,
+    rootDocPath: rootDoc ? rootDoc.path : null,
+    spellCheckLanguage: project.spellCheckLanguage,
+    imageName: project.imageName,
+  }
+}
+
+async function readProjectSettings(client, projectId, socketFactory) {
+  const socket = socketFactory ? socketFactory(client, projectId) : new SocketIo0Client(client, projectId)
+  try {
+    const project = await socket.connect()
+    return { project, settings: projectSettings(project) }
+  } finally {
+    socket.close()
+  }
+}
+
+async function readProjectSettingsWithRetry(client, projectId, socketFactory, attempts = 3, delayMs = 1500) {
+  let lastError
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await readProjectSettings(client, projectId, socketFactory)
+    } catch (error) {
+      lastError = error
+      if (attempt < attempts) await sleep(delayMs)
+    }
+  }
+  throw lastError
+}
+
+async function setRootDocument(client, projectId, rawPath, socketFactory, retryDelayMs = 1500) {
+  const { project } = await readProjectSettings(client, projectId, socketFactory)
+  const entity = findEntity(flattenProject(project), rawPath, ['doc'])
+  await client.post(`project/${projectId}/settings`, { rootDocId: entity.id })
+  let settings
+  try {
+    ;({ settings } = await readProjectSettingsWithRetry(client, projectId, socketFactory, 3, retryDelayMs))
+  } catch (error) {
+    throw new CliError(`Main document update to ${entity.path} was sent but could not be verified: ${error.message} Run \`settings get\` to check.`)
+  }
+  if (settings.rootDoc_id !== entity.id) {
+    throw new CliError(`Main document was not updated: Overleaf still reports ${settings.rootDocPath || settings.rootDoc_id || 'none'}.`)
+  }
+  return { projectId, rootDocPath: settings.rootDocPath, rootDoc_id: settings.rootDoc_id, verified: true }
+}
+
 async function commandSettings(client, action, args, options) {
   const projectId = await client.resolveProject(args[0] || options.project)
   if (action === 'get') {
-    const page = await client.get(`project/${projectId}`)
-    const names = ['ol-compiler', 'ol-rootDoc_id', 'ol-spellCheckLanguage', 'ol-imageName']
-    return { projectId, settings: Object.fromEntries(names.map(name => [name.slice(3), parseMeta(page, name)])) }
+    const { settings } = await readProjectSettings(client, projectId)
+    return { projectId, settings }
+  }
+  if (action === 'set-root') {
+    return setRootDocument(client, projectId, parseNonEmpty(args[1] || options.path, 'main document path'))
   }
   if (action === 'set') {
     const body = parseJsonObject(options.body, '--body')
     await client.post(`project/${projectId}/settings`, body)
-    return { projectId, updated: Object.keys(body) }
+    try {
+      const { settings } = await readProjectSettingsWithRetry(client, projectId)
+      return { projectId, updated: Object.keys(body), settings }
+    } catch (error) {
+      throw new CliError(`Settings update (${Object.keys(body).join(', ')}) was sent but could not be read back: ${error.message} Run \`settings get\` to check.`)
+    }
   }
   throw new CliError('Unknown settings action.')
 }
@@ -1574,7 +1639,9 @@ Core commands:
   overleaf history revert-file <project> <path> --version N --yes
   overleaf history revert-project <project> --version N --yes
   overleaf chat list|send <project>
-  overleaf settings get|set <project>
+  overleaf settings get <project>
+  overleaf settings set-root <project> <path>
+  overleaf settings set <project> --body JSON
   overleaf tag list|create|rename|delete|add-project|remove-project
   overleaf api <GET|POST|PUT|PATCH|DELETE> <relative-route> [--body JSON] [--yes]
 
@@ -1626,6 +1693,9 @@ if (require.main === module) {
 }
 
 module.exports = {
+  buildCompileRequest,
+  projectSettings,
+  setRootDocument,
   buildCommentReplacementUpdate,
   buildDocumentHash,
   buildTextPlan,

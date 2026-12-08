@@ -4,6 +4,7 @@
 
 - Authentication and output
 - Typed command coverage
+- Rename, delete, and prune
 - Review comment model
 - OT document updates
 - Compile artifacts
@@ -25,7 +26,7 @@ Exit code `2` means authentication failed. Other command or protocol failures us
 |---|---|
 | `auth` | `check` |
 | `project` | `list`, `get`, `create`, `clone`, `rename`, `archive`, `unarchive`, `trash`, `restore`, `delete`, `download` |
-| `file` | `list`, `read`, `download`, `write`, `upload`, `mkdir`, `rename`, `move`, `delete` |
+| `file` | `list`, `read`, `download`, `write`, `upload`, `mkdir`, `rename`, `move`, `delete`, `prune` |
 | `comment` | `list`, `threads`, `add`, `replace`, `reply`, `edit`, `resolve`, `reopen`, `delete-message`, `delete-thread` |
 | `compile` | `run`, `download`, `log`, `stop`, `clean` |
 | `history` | `current`, `checkpoint`, `list`, `labels`, `label-create`, `label-delete`, `download`, `revert-file`, `revert-project` |
@@ -34,6 +35,16 @@ Exit code `2` means authentication failed. Other command or protocol failures us
 | `tag` | `list`, `create`, `rename`, `delete`, `add-project`, `remove-project` |
 
 Project selectors use IDs or exact names. File selectors use exact project-relative paths.
+
+## Rename, delete, and prune
+
+The editor routes are `POST /project/:projectId/:entityType/:entityId/rename` with `{name}`, `POST .../move` with `{folder_id}`, and `DELETE /project/:projectId/(doc|file|folder)/:entityId`. Overleaf guards all of them with `ensureUserCanWriteProjectContent`, the same check as editing a document: owners and "Can edit" collaborators pass, viewers and reviewers do not. Creating a history label needs write or review access.
+
+The rename route takes a bare name and answers HTTP 400 `invalid element name` for a path and `file already exists` for a taken name. `file rename` accepts a bare name or a same-folder path, rejects a taken target or another folder before posting, and re-reads the tree to confirm the entity ID now sits at the new path. Rename keeps the entity ID, so the main-document setting and attached comments survive.
+
+`file delete` resolves every path first and deletes nothing if one is missing. It refuses the main document (or a folder holding it) and requires `--recursive` for non-empty folders. It creates one history label, deletes sequentially, reports partial progress if a request fails, and re-reads the tree to confirm that the deleted IDs are gone. `history revert-file PATH --version LABEL_VERSION` restores a deleted file at its old path, with a new entity ID.
+
+`file prune` joins the project over Socket.IO, reads the root documents, and follows `\input`/`\include`/`\import`/`\subfile` plus project `.sty`/`.cls` files. It strips `%` comments (keeping `\%`), resolves graphics against `\graphicspath` and the pdfTeX extension list, and marks every matching candidate as referenced. Arguments containing `\` or `#` are reported as `unresolved`. Deletion goes through the same path as `file delete`. Before deleting, it checks that each candidate path still has the entity ID it had when the plan was made.
 
 ## Review comment model
 

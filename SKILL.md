@@ -1,6 +1,6 @@
 ---
 name: overleaf
-description: Operate Overleaf through the session-authenticated `overleaf` CLI. Use when Codex needs to list, inspect, create, rename, archive, trash, restore, delete, clone, or download Overleaf projects; list, read, create, upload, edit, move, rename, or delete project files; pull, add, reply to, edit, resolve, reopen, or delete Review comments; compile LaTeX; inspect history and labels; use project chat, settings, or tags; or work with an Overleaf/ShareLaTeX instance using an `overleaf_session2` or `sharelatex.sid` cookie.
+description: Operate Overleaf through the session-authenticated `overleaf` CLI. Use when Codex needs to list, inspect, create, rename, archive, trash, restore, delete, clone, or download Overleaf projects; list, read, create, upload, edit, move, rename, or delete project files, or prune files no document references; pull, add, reply to, edit, resolve, reopen, or delete Review comments; compile LaTeX; inspect history and labels; use project chat, settings, or tags; or work with an Overleaf/ShareLaTeX instance using an `overleaf_session2` or `sharelatex.sid` cookie.
 ---
 
 # Overleaf
@@ -76,6 +76,46 @@ overleaf file write PROJECT sections/new.tex --content 'Text' --create
 For an existing document, `file write` refuses diffs that touch any Review comment range. It creates a labeled history checkpoint before a real change, then verifies the final content and every existing thread's quoted text and resolved state. Keep the returned checkpoint version and rollback descriptor.
 
 Use `upload` only for a new binary path. The CLI refuses an existing target because upload replacement can recreate the entity and detach review metadata. Use `--output` for downloads. Require `--yes` for deletion.
+
+### Rename, delete, and clean up files
+
+Owners and collaborators with edit rights ("Can edit") can rename, move, and
+delete files; viewers and reviewers cannot. Every command below re-reads the
+project tree afterwards and reports what Overleaf actually did.
+
+```bash
+overleaf file rename PROJECT figures/old.pdf new.pdf                 # bare name, same folder
+overleaf file rename PROJECT figures/old.pdf figures/new.pdf         # same-folder path also works
+overleaf file move PROJECT figures/new.pdf archive                   # change folders with move
+overleaf file delete PROJECT figures/a.pdf figures/b.pdf --dry-run   # preview, no changes
+overleaf file delete PROJECT figures/a.pdf figures/b.pdf --yes       # one checkpoint, then delete all
+overleaf file prune PROJECT --root main.tex --root supp.tex          # dry run: list unreferenced files
+overleaf file prune PROJECT --root main.tex --only 'figures/*' --yes # delete the unreferenced figures
+```
+
+- `file rename` refuses an existing target and a different folder. It does not
+  rewrite `\includegraphics` or `\input` references; update those with
+  `file write`. Its JSON carries an `undo` command. Pass
+  `--checkpoint-comment` to label history first.
+- `file delete` takes several paths, validates all of them before deleting
+  anything, refuses the main document, and needs `--recursive` for a non-empty
+  folder. It labels history first and returns a `restore` list of
+  `history revert-file` commands, one per deleted file.
+- `file prune` scans the roots for `\input`, `\include`, `\import`,
+  `\includegraphics` (with or without extension, honouring `\graphicspath`),
+  `\bibliography`, `\addbibresource`, `\usepackage`/`\documentclass` of project
+  `.sty`/`.cls` files, `\bibliographystyle`, and listing inputs. Roots are the
+  `--root` documents, the main document, and every other document containing
+  `\documentclass` (use `--roots-only` to scan only `--root` plus the main
+  document). Roots, the main document, and standalone documents are never
+  deleted. Files referenced only in comments are kept unless
+  `--prune-commented`. It is a dry run unless `--yes`, and deletion also needs
+  at least one `--only GLOB` (`*` matches one path segment, `**` any depth).
+  If a reference uses a macro (for example `\includegraphics{\dir/a}`), prune
+  lists it under `unresolved` and refuses to delete until you review it and pass
+  `--allow-unresolved`.
+- Review the dry-run JSON (`candidates`, `keptByComment`, `unresolved`,
+  `missing`) with the user before adding `--yes`, then compile to confirm.
 
 ## Work with comments
 

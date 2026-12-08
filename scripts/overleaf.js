@@ -29,7 +29,17 @@ function parseArgv(argv) {
   const booleanOptions = new Set([
     'yes', 'pretty', 'draft', 'stop-on-first-error', 'force', 'recursive',
     'include-resolved', 'stdin', 'create', 'overwrite', 'raw', 'help',
+    'dry-run', 'roots-only', 'allow-unresolved', 'prune-commented',
   ])
+  // A repeated repeatable option becomes an array; a single use stays a string.
+  const repeatableOptions = new Set(['root', 'only'])
+  const assign = (key, raw) => {
+    if (repeatableOptions.has(key) && options[key] !== undefined) {
+      options[key] = [].concat(options[key], raw)
+    } else {
+      options[key] = raw
+    }
+  }
 
   for (let index = 0; index < argv.length; index += 1) {
     const value = argv[index]
@@ -45,7 +55,7 @@ function parseArgv(argv) {
     const key = value.slice(2, equals === -1 ? undefined : equals)
     if (!key) throw new CliError('Empty option name.')
     if (equals !== -1) {
-      options[key] = value.slice(equals + 1)
+      assign(key, value.slice(equals + 1))
     } else if (booleanOptions.has(key)) {
       options[key] = true
     } else {
@@ -53,11 +63,17 @@ function parseArgv(argv) {
       if (next === undefined || next.startsWith('--')) {
         throw new CliError(`Option --${key} requires a value.`)
       }
-      options[key] = next
+      assign(key, next)
       index += 1
     }
   }
   return { options, positionals }
+}
+
+function optionList(options, key) {
+  const raw = options[key]
+  if (raw === undefined) return []
+  return [].concat(raw).map(item => parseNonEmpty(item, `--${key}`))
 }
 
 function parseNonEmpty(raw, label) {
@@ -804,6 +820,7 @@ function buildCompileRequest(options) {
     stopOnFirstError: options['stop-on-first-error'] === true,
   }
   // overleaf.com rejects `rootResourcePath: null`; omit it so the project's main document is used.
+  if (Array.isArray(options.root)) throw new CliError('compile accepts a single --root.')
   if (options.root !== undefined) body.rootResourcePath = parseProjectPath(options.root)
   return body
 }
@@ -980,8 +997,536 @@ async function commandProject(client, action, args, options) {
   throw new CliError('Unknown project action.')
 }
 
+// ---------------------------------------------------------------------------
+// Rename, delete, and prune
+//
+// The web editor's rename/move/delete routes require the same permission as
+// editing content (owner or "Can edit" collaborator), so these helpers work for
+// collaborators too. Every helper re-reads the project tree after mutating it
+// and reports what Overleaf actually did.
+
+function readProjectTree(client, projectId, socketFactory, attempts = 3, delayMs = 1500) {
+  return readProjectSettingsWithRetry(client, projectId, socketFactory, attempts, delayMs)
+    .then(({ project }) => ({ project, tree: flattenProject(project) }))
+}
+
+function parentPathOf(projectPath) {
+  const parent = path.posix.dirname(projectPath)
+  return parent === '.' ? '' : parent
+}
+
+function joinProjectPath(parent, name) {
+  return parent ? `${parent}/${name}` : name
+}
+
+function parseEntityName(raw) {
+  const name = parseNonEmpty(raw, 'new name')
+  if (name === '.' || name === '..' || /[/\\*\u0000-\u001f]/.test(name)) {
+    throw new CliError(`Invalid file or folder name: ${name}`)
+  }
+  return name
+}
+
+function restoreDescriptors(projectId, paths, version) {
+  return paths.map(projectPath => rollbackFileDescriptor(projectId, projectPath, version))
+}
+
+// `rawTarget` may be a bare name or a path in the same folder.
+async function renameProjectEntity(client, projectId, rawPath, rawTarget, options = {}, socketFactory) {
+  const { tree } = await readProjectTree(client, projectId, socketFactory)
+  const entity = findEntity(tree, rawPath)
+  const parent = parentPathOf(entity.path)
+  const targetText = parseNonEmpty(rawTarget, 'new name')
+  let name
+  if (targetText.includes('/')) {
+    const targetPath = parseProjectPath(targetText)
+    if (parentPathOf(targetPath) !== parent) {
+      throw new CliError(
+        `Rename keeps ${entity.path} in ${parent || 'the project root'}; use \`file move\` to change folders.`
+      )
+    }
+    name = parseEntityName(path.posix.basename(targetPath))
+  } else {
+    name = parseEntityName(targetText)
+  }
+  const newPath = joinProjectPath(parent, name)
+  const base = { projectId, entityId: entity.id, entityType: entity.type, oldPath: entity.path, path: newPath }
+  if (name === entity.name) return { ...base, changed: false }
+  if (tree.entities.some(item => item.path === newPath)) {
+    throw new CliError(`Rename target already exists: ${newPath}`)
+  }
+  const checkpoint = options['checkpoint-comment'] !== undefined
+    ? await createHistoryCheckpoint(client, projectId, options['checkpoint-comment'])
+    : undefined
+  await client.post(`project/${projectId}/${entity.type}/${entity.id}/rename`, { name })
+  let after
+  try {
+    ;({ tree: after } = await readProjectTree(client, projectId, socketFactory))
+  } catch (error) {
+    throw new CliError(`Rename of ${entity.path} was sent but could not be verified: ${error.message} Run \`file list\` to check.`)
+  }
+  const renamed = after.entities.find(item => item.id === entity.id)
+  if (!renamed || renamed.path !== newPath) {
+    throw new CliError(`Rename was not applied: Overleaf reports ${renamed ? renamed.path : 'no entity'} for ${entity.id}.`)
+  }
+  return {
+    ...base,
+    changed: true,
+    verified: true,
+    ...(checkpoint ? { checkpoint } : {}),
+    undo: {
+      action: 'rename',
+      command: `overleaf file rename ${shellQuote(projectId)} ${shellQuote(newPath)} ${shellQuote(entity.name)}`,
+    },
+  }
+}
+
+function planEntityDeletion(tree, rootDocId, rawPaths, options = {}) {
+  if (rawPaths.length === 0) throw new CliError('Give at least one project path to delete.')
+  const selected = []
+  for (const rawPath of rawPaths) {
+    const entity = findEntity(tree, rawPath)
+    if (!selected.some(item => item.id === entity.id)) selected.push(entity)
+  }
+  // A folder deletion already covers everything below it.
+  const entities = selected.filter(entity => !selected.some(other =>
+    other.type === 'folder' && other.id !== entity.id && entity.path.startsWith(`${other.path}/`)))
+  const plan = entities.map(entity => {
+    const contents = entity.type === 'folder'
+      ? tree.entities.filter(item => item.path.startsWith(`${entity.path}/`))
+      : []
+    return { ...entity, contents }
+  })
+  for (const entity of plan) {
+    const coversRoot = entity.id === rootDocId || entity.contents.some(item => item.id === rootDocId)
+    if (rootDocId && coversRoot) {
+      throw new CliError(`Refusing to delete the main document (${entity.path}); change it with \`settings set-root\` first.`)
+    }
+    if (entity.type === 'folder' && entity.contents.length > 0 && options.recursive !== true) {
+      const count = `${entity.contents.length} ${entity.contents.length === 1 ? 'entity' : 'entities'}`
+      throw new CliError(`${entity.path} is a non-empty folder (${count}); add --recursive to delete it.`)
+    }
+  }
+  return plan
+}
+
+function summarizePaths(paths, limit = 6) {
+  return paths.length <= limit ? paths.join(', ') : `${paths.slice(0, limit).join(', ')} and ${paths.length - limit} more`
+}
+
+async function deleteProjectEntities(client, projectId, rawPaths, options = {}, socketFactory) {
+  const { project, tree } = await readProjectTree(client, projectId, socketFactory)
+  const plan = planEntityDeletion(tree, project.rootDoc_id, rawPaths, options)
+  const expected = options.expectedEntityIds
+  const replaced = expected ? plan.filter(entity => expected.has(entity.path) && expected.get(entity.path) !== entity.id) : []
+  if (replaced.length > 0) {
+    throw new CliError(`Entities changed since the plan was made: ${replaced.map(item => item.path).join(', ')}; rerun the command.`)
+  }
+  const describe = entity => ({
+    path: entity.path,
+    entityId: entity.id,
+    entityType: entity.type,
+    ...(entity.type === 'folder' ? { contains: entity.contents.map(item => item.path) } : {}),
+  })
+  if (options['dry-run'] === true) {
+    return { projectId, dryRun: true, wouldDelete: plan.map(describe) }
+  }
+  requireYes(options, 'Deleting project entities')
+  const checkpoint = await createHistoryCheckpoint(
+    client,
+    projectId,
+    options['checkpoint-comment'] || `Before deleting ${summarizePaths(plan.map(entity => entity.path))}`
+  )
+  const restorable = plan.flatMap(entity => entity.type === 'folder'
+    ? entity.contents.filter(item => item.type !== 'folder').map(item => item.path)
+    : [entity.path])
+  const deleted = []
+  for (const entity of plan) {
+    try {
+      await client.delete(`project/${projectId}/${entity.type}/${entity.id}`)
+    } catch (error) {
+      throw new CliError(`Deleting ${entity.path} failed; earlier deletions were applied.`, 1, {
+        cause: error.message || String(error),
+        deleted: deleted.map(item => item.path),
+        remaining: plan.slice(deleted.length).map(item => item.path),
+        checkpoint,
+        restore: restoreDescriptors(projectId, restorable, checkpoint.version),
+      })
+    }
+    deleted.push(entity)
+  }
+  let after
+  try {
+    ;({ tree: after } = await readProjectTree(client, projectId, socketFactory))
+  } catch (error) {
+    throw new CliError(`Deletion was sent but could not be verified: ${error.message} Run \`file list\` to check.`, 1, { checkpoint })
+  }
+  const survivors = deleted.filter(entity => after.entities.some(item => item.id === entity.id))
+  if (survivors.length > 0) {
+    throw new CliError(`Overleaf still lists deleted entities: ${survivors.map(item => item.path).join(', ')}`, 1, { checkpoint })
+  }
+  return {
+    projectId,
+    deleted: deleted.map(describe),
+    verified: true,
+    checkpoint,
+    restore: restoreDescriptors(projectId, restorable, checkpoint.version),
+  }
+}
+
+function globToRegExp(glob) {
+  let pattern = parseNonEmpty(glob, 'glob').replace(/^\.\//, '')
+  if (pattern.endsWith('/')) pattern += '**'
+  let source = ''
+  for (let index = 0; index < pattern.length; index += 1) {
+    const char = pattern[index]
+    if (char === '*' && pattern[index + 1] === '*') {
+      if (pattern[index + 2] === '/') {
+        source += '(?:.*/)?'
+        index += 2
+      } else {
+        source += '.*'
+        index += 1
+      }
+    } else if (char === '*') {
+      source += '[^/]*'
+    } else if (char === '?') {
+      source += '[^/]'
+    } else {
+      source += char.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+    }
+  }
+  return new RegExp(`^${source}$`)
+}
+
+function splitTexComments(content) {
+  const code = []
+  const comments = []
+  for (const line of content.split('\n')) {
+    let cut = -1
+    for (let index = 0; index < line.length; index += 1) {
+      if (line[index] === '\\') {
+        index += 1
+      } else if (line[index] === '%') {
+        cut = index
+        break
+      }
+    }
+    code.push(cut === -1 ? line : line.slice(0, cut))
+    comments.push(cut === -1 ? '' : line.slice(cut + 1))
+  }
+  return { code: code.join('\n'), comments: comments.join('\n') }
+}
+
+const TEX_REFERENCE_COMMANDS = {
+  input: { kind: 'tex' },
+  include: { kind: 'tex' },
+  subfile: { kind: 'tex' },
+  InputIfFileExists: { kind: 'tex' },
+  import: { kind: 'tex', args: 2 },
+  subimport: { kind: 'tex', args: 2 },
+  inputfrom: { kind: 'tex', args: 2 },
+  includefrom: { kind: 'tex', args: 2 },
+  subinputfrom: { kind: 'tex', args: 2 },
+  subincludefrom: { kind: 'tex', args: 2 },
+  includegraphics: { kind: 'graphics' },
+  includepdf: { kind: 'graphics' },
+  includesvg: { kind: 'svg' },
+  graphicspath: { kind: 'graphicspath' },
+  bibliography: { kind: 'bib', list: true },
+  nobibliography: { kind: 'bib', list: true },
+  addbibresource: { kind: 'bibresource' },
+  addglobalbib: { kind: 'bibresource' },
+  bibliographystyle: { kind: 'bst' },
+  usepackage: { kind: 'sty', list: true },
+  RequirePackage: { kind: 'sty', list: true },
+  RequirePackageWithOptions: { kind: 'sty', list: true },
+  documentclass: { kind: 'cls' },
+  LoadClass: { kind: 'cls' },
+  LoadClassWithOptions: { kind: 'cls' },
+  lstinputlisting: { kind: 'verbatim' },
+  verbatiminput: { kind: 'verbatim' },
+  VerbatimInput: { kind: 'verbatim' },
+  inputminted: { kind: 'verbatim', args: 2, use: 1 },
+}
+
+function readBalanced(text, index, open, close) {
+  if (text[index] !== open) return undefined
+  let depth = 0
+  for (let cursor = index; cursor < text.length; cursor += 1) {
+    if (text[cursor] === '\\') {
+      cursor += 1
+      continue
+    }
+    if (text[cursor] === open) depth += 1
+    else if (text[cursor] === close) {
+      depth -= 1
+      if (depth === 0) return { value: text.slice(index + 1, cursor), end: cursor + 1 }
+    }
+  }
+  return undefined
+}
+
+function skipSpace(text, index) {
+  while (index < text.length && /\s/.test(text[index])) index += 1
+  return index
+}
+
+// Returns the file references in LaTeX source without comments.
+function extractTexReferences(code) {
+  const references = []
+  const pattern = /\\([A-Za-z]+)\*?/g
+  let match
+  while ((match = pattern.exec(code)) !== null) {
+    const command = match[1]
+    const spec = TEX_REFERENCE_COMMANDS[command]
+    if (!spec) continue
+    const afterName = match.index + match[0].length
+    let cursor = afterName
+    const args = []
+    const wanted = spec.args || 1
+    while (args.length < wanted) {
+      cursor = skipSpace(code, cursor)
+      const optional = readBalanced(code, cursor, '[', ']')
+      if (optional) {
+        cursor = optional.end
+        continue
+      }
+      const required = readBalanced(code, cursor, '{', '}')
+      if (!required) break
+      args.push(required.value)
+      cursor = required.end
+    }
+    if (args.length === 0 && command === 'input') {
+      const bare = /^\s+([^\s{}%\\]+)/.exec(code.slice(afterName))
+      if (bare) {
+        args.push(bare[1])
+        cursor = afterName + bare[0].length
+      }
+    }
+    if (args.length < wanted) continue
+    pattern.lastIndex = cursor
+    if (spec.kind === 'graphicspath') {
+      const prefixes = [...args[0].matchAll(/\{([^{}]*)\}/g)].map(item => item[1].trim()).filter(Boolean)
+      references.push({ command, kind: 'graphicspath', target: prefixes.join(','), prefixes })
+      continue
+    }
+    if (wanted === 2 && spec.use === undefined) {
+      references.push({ command, kind: spec.kind, target: args[1].trim(), directory: args[0].trim() })
+      continue
+    }
+    const raw = args[spec.use || 0]
+    const targets = spec.list ? raw.split(',') : [raw]
+    for (const target of targets.map(item => item.trim()).filter(Boolean)) {
+      references.push({ command, kind: spec.kind, target })
+    }
+  }
+  return references
+}
+
+const GRAPHICS_EXTENSIONS = [
+  '.pdf', '.png', '.jpg', '.jpeg', '.eps', '.ps', '.mps', '.jbig2', '.jb2', '.svg',
+  '.PDF', '.PNG', '.JPG', '.JPEG', '.EPS',
+]
+
+function referenceCandidates(reference, graphicsPrefixes) {
+  const target = reference.target.replace(/^"(.*)"$/, '$1')
+  const join = (directory, name) => path.posix.normalize(directory ? `${directory.replace(/\/*$/, '')}/${name}` : name)
+  const withExtension = (name, extensions) => [name, ...extensions.map(extension => `${name}${extension}`)]
+  let names
+  if (reference.kind === 'tex') names = withExtension(target, ['.tex'])
+  else if (reference.kind === 'graphics') names = withExtension(target, GRAPHICS_EXTENSIONS)
+  else if (reference.kind === 'svg') names = withExtension(target, ['.svg'])
+  else if (reference.kind === 'bib') names = target.endsWith('.bib') ? [target] : [`${target}.bib`, target]
+  else if (reference.kind === 'bst') names = [`${target}.bst`]
+  else if (reference.kind === 'sty') names = [`${target}.sty`]
+  else if (reference.kind === 'cls') names = [`${target}.cls`]
+  else names = [target]
+  const directories = reference.directory !== undefined ? [reference.directory] : ['']
+  if (reference.kind === 'graphics' || reference.kind === 'svg') directories.push(...graphicsPrefixes)
+  if (reference.baseDirectory) directories.push(...directories.map(directory => join(reference.baseDirectory, directory)))
+  const candidates = new Set()
+  for (const directory of directories) {
+    for (const name of names) {
+      const candidate = join(directory, name).replace(/^\.\//, '')
+      if (!candidate.startsWith('../') && !candidate.startsWith('/')) candidates.add(candidate)
+    }
+  }
+  return [...candidates]
+}
+
+const SYSTEM_REFERENCE_KINDS = new Set(['sty', 'cls', 'bst'])
+const FOLLOWED_REFERENCE_KINDS = new Set(['tex', 'sty', 'cls'])
+
+// Walks \input-style references from the roots and resolves every file reference
+// against the project tree. `loadDoc(path)` returns a document's text.
+async function collectTexReferences(tree, rootPaths, loadDoc) {
+  const byPath = new Map(tree.entities.filter(item => item.type !== 'folder').map(item => [item.path, item]))
+  const referenced = new Map()
+  const commentReferenced = new Map()
+  const unresolved = []
+  const missing = []
+  const pending = []
+  const graphicsPrefixes = []
+  const scanned = []
+  const queue = rootPaths.map(rootPath => ({ path: rootPath, baseDirectory: '' }))
+  const visited = new Set()
+  const note = (map, entityPath, from) => {
+    const sources = map.get(entityPath) || []
+    if (!sources.includes(from)) sources.push(from)
+    map.set(entityPath, sources)
+  }
+  while (queue.length > 0) {
+    const item = queue.shift()
+    if (visited.has(item.path)) continue
+    visited.add(item.path)
+    const entity = byPath.get(item.path)
+    if (!entity || entity.type !== 'doc') continue
+    scanned.push(item.path)
+    const { code, comments } = splitTexComments(await loadDoc(item.path))
+    for (const [text, inComment] of [[code, false], [comments, true]]) {
+      for (const reference of extractTexReferences(text)) {
+        if (reference.kind === 'graphicspath') {
+          if (!inComment) graphicsPrefixes.push(...reference.prefixes)
+          continue
+        }
+        const entry = { ...reference, from: item.path, inComment, baseDirectory: item.baseDirectory }
+        if (/[\\#]/.test(reference.target) || /[\\#]/.test(reference.directory || '')) {
+          if (!inComment) unresolved.push({ from: item.path, command: reference.command, target: reference.target })
+          continue
+        }
+        if (!inComment && FOLLOWED_REFERENCE_KINDS.has(reference.kind)) {
+          for (const candidate of referenceCandidates(entry, graphicsPrefixes)) {
+            if (byPath.get(candidate)?.type === 'doc') {
+              const nested = reference.directory !== undefined
+                ? path.posix.normalize(joinProjectPath(item.baseDirectory, reference.directory)).replace(/\/$/, '')
+                : item.baseDirectory
+              queue.push({ path: candidate, baseDirectory: nested === '.' ? '' : nested })
+            }
+          }
+        }
+        pending.push(entry)
+      }
+    }
+  }
+  for (const entry of pending) {
+    const matches = referenceCandidates(entry, graphicsPrefixes).filter(candidate => byPath.has(candidate))
+    if (matches.length === 0) {
+      if (!entry.inComment && !SYSTEM_REFERENCE_KINDS.has(entry.kind)) {
+        missing.push({ from: entry.from, command: entry.command, target: entry.target })
+      }
+      continue
+    }
+    for (const match of matches) note(entry.inComment ? commentReferenced : referenced, match, entry.from)
+  }
+  for (const entityPath of referenced.keys()) commentReferenced.delete(entityPath)
+  return { scanned, referenced, commentReferenced, unresolved, missing, graphicsPrefixes }
+}
+
+const PRUNE_PROTECTED_NAMES = new Set(['latexmkrc', '.latexmkrc'])
+
+function isStandaloneTex(content) {
+  return /\\documentclass\b/.test(splitTexComments(content).code)
+}
+
+async function buildPrunePlan(tree, rootDocId, options, loadDoc) {
+  const docs = tree.entities.filter(item => item.type === 'doc')
+  const mainDocument = docs.find(item => item.id === rootDocId)
+  const explicitRoots = optionList(options, 'root').map(rawPath => findEntity(tree, rawPath, ['doc']).path)
+  const roots = new Map(explicitRoots.map(rootPath => [rootPath, 'explicit']))
+  if (mainDocument && !roots.has(mainDocument.path)) roots.set(mainDocument.path, 'main-document')
+  const cache = new Map()
+  const load = async docPath => {
+    if (!cache.has(docPath)) cache.set(docPath, await loadDoc(docPath))
+    return cache.get(docPath)
+  }
+  const standalone = []
+  for (const doc of docs.filter(item => /\.(tex|ltx)$/i.test(item.name))) {
+    if (isStandaloneTex(await load(doc.path))) standalone.push(doc.path)
+  }
+  if (options['roots-only'] !== true) {
+    for (const docPath of standalone) if (!roots.has(docPath)) roots.set(docPath, 'standalone-document')
+  }
+  if (roots.size === 0) throw new CliError('No root documents: pass --root or set a main document.')
+  const scan = await collectTexReferences(tree, [...roots.keys()], load)
+  const onlyPatterns = optionList(options, 'only').map(globToRegExp)
+  const protectedReasons = new Map()
+  for (const [rootPath, reason] of roots) protectedReasons.set(rootPath, reason === 'explicit' ? 'root' : reason)
+  for (const docPath of standalone) if (!protectedReasons.has(docPath)) protectedReasons.set(docPath, 'standalone-document')
+  for (const item of tree.entities) if (PRUNE_PROTECTED_NAMES.has(item.name)) protectedReasons.set(item.path, 'build-config')
+  const keepCommented = options['prune-commented'] !== true
+  const candidates = []
+  const keptByComment = []
+  for (const item of tree.entities) {
+    if (item.type === 'folder' || scan.referenced.has(item.path) || protectedReasons.has(item.path)) continue
+    if (onlyPatterns.length > 0 && !onlyPatterns.some(pattern => pattern.test(item.path))) continue
+    if (keepCommented && scan.commentReferenced.has(item.path)) {
+      keptByComment.push({ path: item.path, commentedIn: scan.commentReferenced.get(item.path) })
+      continue
+    }
+    candidates.push({ path: item.path, entityId: item.id, entityType: item.type })
+  }
+  return {
+    roots: [...roots].map(([rootPath, reason]) => ({ path: rootPath, reason })),
+    scanned: scan.scanned,
+    only: optionList(options, 'only'),
+    referenced: [...scan.referenced].map(([entityPath, from]) => ({ path: entityPath, from })).sort((a, b) => a.path.localeCompare(b.path)),
+    keptByComment,
+    protected: [...protectedReasons].map(([entityPath, reason]) => ({ path: entityPath, reason })),
+    unresolved: scan.unresolved,
+    missing: scan.missing,
+    candidates,
+  }
+}
+
+async function pruneProjectFiles(client, projectId, options = {}, socketFactory) {
+  const socket = socketFactory ? socketFactory(client, projectId) : new SocketIo0Client(client, projectId)
+  let plan
+  try {
+    const project = await socket.connect()
+    const tree = flattenProject(project)
+    plan = await buildPrunePlan(tree, project.rootDoc_id, options, async docPath => {
+      const entity = findEntity(tree, docPath, ['doc'])
+      const document = await socket.joinDoc(entity.id)
+      await socket.leaveDoc(entity.id)
+      return document.content
+    })
+  } finally {
+    socket.close()
+  }
+  if (options.yes !== true || plan.candidates.length === 0) {
+    return { projectId, dryRun: options.yes !== true, ...plan, deleted: [] }
+  }
+  if (plan.only.length === 0) {
+    throw new CliError('Deleting with prune requires at least one --only GLOB (use --only "**" to allow every path).', 1, { candidates: plan.candidates })
+  }
+  if (plan.unresolved.length > 0 && options['allow-unresolved'] !== true) {
+    throw new CliError('Some references use macros and cannot be resolved; review them and add --allow-unresolved to delete anyway.', 1, { unresolved: plan.unresolved })
+  }
+  const result = await deleteProjectEntities(
+    client,
+    projectId,
+    plan.candidates.map(item => item.path),
+    {
+      yes: true,
+      'checkpoint-comment': options['checkpoint-comment'] || `Before pruning ${plan.candidates.length} unreferenced files`,
+      expectedEntityIds: new Map(plan.candidates.map(item => [item.path, item.entityId])),
+    },
+    socketFactory
+  )
+  return { projectId, dryRun: false, ...plan, deleted: result.deleted, verified: result.verified, checkpoint: result.checkpoint, restore: result.restore }
+}
+
 async function commandFile(client, action, args, options) {
   const projectId = await client.resolveProject(args[0] || options.project)
+  if (action === 'rename') {
+    return renameProjectEntity(client, projectId, args[1] || options.path, args[2] || options.name, options)
+  }
+  if (action === 'delete') {
+    const paths = args.length > 1 ? args.slice(1) : optionList(options, 'path')
+    return deleteProjectEntities(client, projectId, paths, options)
+  }
+  if (action === 'prune') return pruneProjectFiles(client, projectId, options)
   return withProjectSocket(client, projectId, async (socket, project, tree) => {
     if (action === 'list') return { projectId, rootId: tree.rootId, entities: tree.entities }
     if (action === 'read' || action === 'download') {
@@ -1153,23 +1698,11 @@ async function commandFile(client, action, args, options) {
       const result = await client.post(`project/${projectId}/folder`, { name: path.posix.basename(folderPath), parent_folder_id: parent.id })
       return { projectId, folder: result }
     }
-    if (action === 'rename') {
-      const entity = findEntity(tree, args[1] || options.path)
-      const name = parseNonEmpty(args[2] || options.name, 'new name')
-      await client.post(`project/${projectId}/${entity.type}/${entity.id}/rename`, { name })
-      return { projectId, entityId: entity.id, oldPath: entity.path, name }
-    }
     if (action === 'move') {
       const entity = findEntity(tree, args[1] || options.path)
       const folder = findFolder(tree, args[2] || options.to)
       await client.post(`project/${projectId}/${entity.type}/${entity.id}/move`, { folder_id: folder.id })
       return { projectId, entityId: entity.id, path: entity.path, parentId: folder.id, parentPath: folder.path }
-    }
-    if (action === 'delete') {
-      requireYes(options, 'Deleting a project entity')
-      const entity = findEntity(tree, args[1] || options.path)
-      await client.delete(`project/${projectId}/${entity.type}/${entity.id}`)
-      return { projectId, entityId: entity.id, path: entity.path, deleted: true }
     }
     throw new CliError('Unknown file action.')
   })
@@ -1627,7 +2160,11 @@ Core commands:
   overleaf file read|download <project> <path> [--output FILE] [--raw]
   overleaf file write <project> <path> (--content TEXT|--from FILE|--stdin) [--create] [--checkpoint-comment TEXT]
   overleaf file upload <project> <path> (--from FILE|--stdin)
-  overleaf file mkdir|rename|move|delete <project> <path> [argument]
+  overleaf file mkdir <project> <folder>
+  overleaf file rename <project> <path> <new-name> [--checkpoint-comment TEXT]
+  overleaf file move <project> <path> <folder>
+  overleaf file delete <project> <path>... (--dry-run|--yes) [--recursive]
+  overleaf file prune <project> [--root DOC]... [--only GLOB]... [--yes]
   overleaf comment list|threads <project> [--include-resolved]
   overleaf comment add <project> <path> (--quote TEXT|--start N --end N) --content TEXT
   overleaf comment replace <project> <thread> (--content TEXT|--from FILE|--stdin)
@@ -1694,6 +2231,15 @@ if (require.main === module) {
 
 module.exports = {
   buildCompileRequest,
+  buildPrunePlan,
+  collectTexReferences,
+  deleteProjectEntities,
+  extractTexReferences,
+  globToRegExp,
+  planEntityDeletion,
+  pruneProjectFiles,
+  renameProjectEntity,
+  splitTexComments,
   projectSettings,
   setRootDocument,
   buildCommentReplacementUpdate,

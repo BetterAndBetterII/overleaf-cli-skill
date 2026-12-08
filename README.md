@@ -14,7 +14,7 @@ It signs in with your browser's Overleaf session cookie, so you don't need an AP
 | Area | Commands |
 |---|---|
 | Projects | list, get, create, clone, rename, archive / unarchive, trash / restore, delete, download as ZIP |
-| Files | list the tree, read, download, write text (through Overleaf's real-time OT channel), upload new binaries, mkdir, rename, move, delete |
+| Files | list the tree, read, download, write text (through Overleaf's real-time OT channel), upload new binaries, mkdir, rename, move, delete one or many, prune files no document references |
 | Review comments | list with document path and quoted text, add on an exact quote, reply, edit, resolve / reopen, change the quoted text while keeping the thread, delete |
 | Compile | compile, then save the PDF and/or log; stop; clear the cache |
 | History | current version, labelled checkpoints, list versions and labels, download, revert a file or the whole project |
@@ -30,7 +30,7 @@ Overleaf documents are often edited by several people at once, and an agent that
 - **A labelled history checkpoint is created before each real change.** The command returns the checkpoint version so you can roll back.
 - **Review comments are protected.** `file write` refuses diffs that touch commented text, then checks that every thread kept its quoted text and resolved state. To change commented text, use `comment replace`, which moves the comment range in the same update.
 - **`upload` refuses to overwrite an existing file**, because replacing an entity can detach its review metadata.
-- **Destructive and raw-mutation commands need `--yes`.**
+- **Destructive and raw-mutation commands need `--yes`.** `file delete` and `file prune` label history first and return the `history revert-file` commands that restore each deleted file. `file prune` is a dry run unless `--yes`.
 - `SKILL.md` and `references/safe-edit-sop.md` give the agent a remote-first workflow: pull the current remote document, merge only the intended changes, and pull again right before writing.
 
 ## Requirements
@@ -173,6 +173,12 @@ overleaf comment replace "My Paper" THREAD_ID --content 'reworded sentence'
 # Compile and save the PDF and log from the same build
 overleaf compile run "My Paper" --root main.tex --pdf-output paper.pdf --log-output output.log
 
+# Rename and clean up files (owners and "Can edit" collaborators)
+overleaf file rename "My Paper" figures/fig_v3.pdf overview.pdf
+overleaf file delete "My Paper" figures/old1.pdf figures/old2.pdf --yes
+overleaf file prune "My Paper" --root main.tex --root supplementary.tex          # dry run
+overleaf file prune "My Paper" --root main.tex --root supplementary.tex --only 'figures/*' --yes
+
 # History
 overleaf history checkpoint "My Paper" --comment 'Before revision batch'
 overleaf history list "My Paper"
@@ -189,6 +195,7 @@ Once the skill is installed and `OVERLEAF_SESSION2` is set in the environment th
 - "Pull all unresolved review comments on *My Paper* and summarise what reviewers asked for."
 - "Fix the typo the reviewer pointed out in section 3, reply on the thread, and resolve it after the paper compiles."
 - "Compile *My Paper* and tell me why it fails."
+- "Which figures in *My Paper* are no longer used by main.tex or the supplement? Delete them after I confirm."
 
 `SKILL.md` tells the agent to pull before editing, to keep replies idempotent (edit its own earlier reply instead of posting duplicates), and to ask before running anything destructive.
 

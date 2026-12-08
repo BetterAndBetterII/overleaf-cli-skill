@@ -432,3 +432,359 @@ test('set-root says the update was sent when read-back keeps failing', async () 
   await assert.rejects(setRootDocument(client, 'p1', 'CameraReady.tex', socketFactory, 1), /was sent but could not be verified: socket down/)
 })
 
+
+// ---------------------------------------------------------------------------
+// rename / delete / prune
+
+const {
+  buildPrunePlan,
+  collectTexReferences,
+  deleteProjectEntities,
+  extractTexReferences,
+  globToRegExp,
+  pruneProjectFiles,
+  renameProjectEntity,
+  splitTexComments,
+} = require('./overleaf')
+
+const FILE_PROJECT_DOCS = {
+  'main.tex': [
+    '\\documentclass{article}',
+    '\\usepackage[submission]{aaai}',
+    '\\graphicspath{{img/}}',
+    '\\begin{document}',
+    '\\input{sections/intro}',
+    '\\includegraphics[width=\\linewidth]{figures/a}',
+    '\\includegraphics{b}',
+    '% \\includegraphics{figures/c.pdf}',
+    'Save 50\\% here \\includegraphics{figures/e.png}',
+    '\\bibliography{refs}',
+    '\\end{document}',
+  ].join('\n'),
+  'sections/intro.tex': '\\section{Intro}\\input sections/detail ',
+  'sections/detail.tex': 'Detail.',
+  'sections/old.tex': 'Old text.',
+  'supp.tex': '\\documentclass{article}\\begin{document}\\includegraphics{figures/s1.pdf}\\end{document}',
+  'aaai.sty': '\\RequirePackage{xcolor}\\bibliographystyle{aaai}',
+  'aaai.bst': 'ENTRY',
+  'refs.bib': '@misc{x}',
+}
+
+function fileProject() {
+  return {
+    _id: 'p1',
+    rootDoc_id: 'dmain',
+    compiler: 'pdflatex',
+    rootFolder: [{
+      _id: 'root',
+      folders: [
+        {
+          _id: 'ffig',
+          name: 'figures',
+          folders: [],
+          docs: [],
+          fileRefs: [
+            { _id: 'fa', name: 'a.pdf' },
+            { _id: 'fc', name: 'c.pdf' },
+            { _id: 'fd', name: 'd.pdf' },
+            { _id: 'fe', name: 'e.png' },
+            { _id: 'fs1', name: 's1.pdf' },
+          ],
+        },
+        { _id: 'fimg', name: 'img', folders: [], docs: [], fileRefs: [{ _id: 'fb', name: 'b.jpg' }] },
+        {
+          _id: 'fsec',
+          name: 'sections',
+          folders: [],
+          docs: [
+            { _id: 'dintro', name: 'intro.tex' },
+            { _id: 'ddetail', name: 'detail.tex' },
+            { _id: 'dold', name: 'old.tex' },
+          ],
+          fileRefs: [],
+        },
+      ],
+      docs: [
+        { _id: 'dmain', name: 'main.tex' },
+        { _id: 'dsupp', name: 'supp.tex' },
+        { _id: 'dsty', name: 'aaai.sty' },
+        { _id: 'dbst', name: 'aaai.bst' },
+        { _id: 'dbib', name: 'refs.bib' },
+      ],
+      fileRefs: [{ _id: 'fword', name: 'notes.docx' }],
+    }],
+  }
+}
+
+function eachFolder(folder, visit) {
+  visit(folder)
+  for (const child of folder.folders || []) eachFolder(child, visit)
+}
+
+function contentById(project, docs) {
+  const byId = new Map()
+  const walk = (folder, prefix) => {
+    for (const child of folder.folders || []) walk(child, `${prefix}${child.name}/`)
+    for (const doc of folder.docs || []) byId.set(doc._id, docs[`${prefix}${doc.name}`])
+  }
+  walk(project.rootFolder[0], '')
+  return byId
+}
+
+function fakeFileServer({ ignoreRename = false, ignoreDelete = false, docs = FILE_PROJECT_DOCS, failDeleteOf } = {}) {
+  const project = fileProject()
+  const contents = contentById(project, docs)
+  const state = { project, calls: [], version: 10 }
+  const client = {
+    async post(route, body) {
+      state.calls.push(['POST', route, body])
+      if (route.endsWith('/flush')) return null
+      if (route.endsWith('/labels')) return { id: `label${body.version}`, version: body.version }
+      const rename = /\/(doc|file|folder)\/([^/]+)\/rename$/.exec(route)
+      if (rename && !ignoreRename) {
+        eachFolder(project.rootFolder[0], folder => {
+          for (const list of [folder.docs, folder.fileRefs, folder.folders]) {
+            for (const item of list || []) if (item._id === rename[2]) item.name = body.name
+          }
+        })
+        state.version += 1
+      }
+      return {}
+    },
+    async get(route) {
+      state.calls.push(['GET', route])
+      return { updates: [{ fromV: state.version - 1, toV: state.version }] }
+    },
+    async delete(route) {
+      state.calls.push(['DELETE', route])
+      const id = route.split('/').pop()
+      if (id === failDeleteOf) throw new Error('HTTP 500')
+      if (!ignoreDelete) {
+        eachFolder(project.rootFolder[0], folder => {
+          folder.docs = (folder.docs || []).filter(item => item._id !== id)
+          folder.fileRefs = (folder.fileRefs || []).filter(item => item._id !== id)
+          folder.folders = (folder.folders || []).filter(item => item._id !== id)
+        })
+        state.version += 1
+      }
+      return null
+    },
+  }
+  const socketFactory = () => ({
+    async connect() { return JSON.parse(JSON.stringify(project)) },
+    async joinDoc(id) { return { content: contents.get(id) } },
+    async leaveDoc() {},
+    close() {},
+  })
+  return { state, client, socketFactory }
+}
+
+function treeOf(project) {
+  const entities = []
+  const walk = (folder, prefix) => {
+    for (const child of folder.folders || []) {
+      entities.push({ id: child._id, name: child.name, path: `${prefix}${child.name}`, type: 'folder' })
+      walk(child, `${prefix}${child.name}/`)
+    }
+    for (const doc of folder.docs || []) entities.push({ id: doc._id, name: doc.name, path: `${prefix}${doc.name}`, type: 'doc' })
+    for (const file of folder.fileRefs || []) entities.push({ id: file._id, name: file.name, path: `${prefix}${file.name}`, type: 'file' })
+  }
+  walk(project.rootFolder[0], '')
+  return { rootId: 'root', entities }
+}
+
+const loadFileDoc = async docPath => FILE_PROJECT_DOCS[docPath]
+const mutations = calls => calls.filter(([method, route]) => method === 'DELETE' || /\/(rename|labels)$/.test(route))
+
+test('parseArgv collects repeated --root and --only, and compile still takes one root', () => {
+  const { options } = parseArgv(['file', 'prune', 'p', '--root', 'a.tex', '--root=b.tex', '--only', 'figures/*', '--yes'])
+  assert.deepEqual(options.root, ['a.tex', 'b.tex'])
+  assert.equal(options.only, 'figures/*')
+  assert.equal(parseArgv(['compile', 'run', 'p', '--root', 'a.tex']).options.root, 'a.tex')
+  assert.throws(() => buildCompileRequest({ root: ['a.tex', 'b.tex'] }), /single --root/)
+})
+
+test('splitTexComments keeps escaped percent signs in code', () => {
+  assert.deepEqual(splitTexComments('50\\% done % note\n%all'), { code: '50\\% done \n', comments: ' note\nall' })
+})
+
+test('extractTexReferences reads optional arguments, lists, bare \\input, and two-argument imports', () => {
+  const references = extractTexReferences([
+    '\\includegraphics[width=0.5\\linewidth, trim={0 0 1 1}]{figures/x}',
+    '\\input sections/a \\include{b}',
+    '\\usepackage[T1]{fontenc,local}',
+    '\\bibliography{refs, more}',
+    '\\import{chapters/}{one}',
+    '\\inputminted{python}{code/run.py}',
+    '\\graphicspath{{img/}{plots/}}',
+    '\\def\\input@path{{x/}}',
+  ].join('\n'))
+  assert.deepEqual(references.map(item => [item.command, item.target, item.directory]), [
+    ['includegraphics', 'figures/x', undefined],
+    ['input', 'sections/a', undefined],
+    ['include', 'b', undefined],
+    ['usepackage', 'fontenc', undefined],
+    ['usepackage', 'local', undefined],
+    ['bibliography', 'refs', undefined],
+    ['bibliography', 'more', undefined],
+    ['import', 'one', 'chapters/'],
+    ['inputminted', 'code/run.py', undefined],
+    ['graphicspath', 'img/,plots/', undefined],
+  ])
+})
+
+test('globToRegExp matches one segment with * and any depth with **', () => {
+  assert.equal(globToRegExp('figures/*').test('figures/a.pdf'), true)
+  assert.equal(globToRegExp('figures/*').test('figures/old/a.pdf'), false)
+  assert.equal(globToRegExp('figures/**').test('figures/old/a.pdf'), true)
+  assert.equal(globToRegExp('figures/').test('figures/old/a.pdf'), true)
+  assert.equal(globToRegExp('**/*.png').test('a.png'), true)
+  assert.equal(globToRegExp('**/*.png').test('x/y/a.png'), true)
+  assert.equal(globToRegExp('fig?.pdf').test('fig1.pdf'), true)
+  assert.equal(globToRegExp('a.pdf').test('aXpdf'), false)
+})
+
+test('collectTexReferences follows inputs and packages and resolves graphics extensions and paths', async () => {
+  const tree = treeOf(fileProject())
+  const scan = await collectTexReferences(tree, ['main.tex'], loadFileDoc)
+  assert.deepEqual(scan.scanned, ['main.tex', 'aaai.sty', 'sections/intro.tex', 'sections/detail.tex'])
+  assert.deepEqual([...scan.referenced.keys()].sort(), [
+    'aaai.bst', 'aaai.sty', 'figures/a.pdf', 'figures/e.png', 'img/b.jpg', 'refs.bib',
+    'sections/detail.tex', 'sections/intro.tex',
+  ])
+  assert.deepEqual([...scan.commentReferenced.keys()], ['figures/c.pdf'])
+  assert.deepEqual(scan.missing, [])
+})
+
+test('prune plan protects roots and standalone documents and keeps commented-out figures', async () => {
+  const tree = treeOf(fileProject())
+  const plan = await buildPrunePlan(tree, 'dmain', { only: 'figures/*' }, loadFileDoc)
+  assert.deepEqual(plan.roots, [
+    { path: 'main.tex', reason: 'main-document' },
+    { path: 'supp.tex', reason: 'standalone-document' },
+  ])
+  assert.deepEqual(plan.candidates.map(item => item.path), ['figures/d.pdf'])
+  assert.deepEqual(plan.keptByComment, [{ path: 'figures/c.pdf', commentedIn: ['main.tex'] }])
+
+  const strict = await buildPrunePlan(tree, 'dmain', { root: 'main.tex', 'roots-only': true, 'prune-commented': true }, loadFileDoc)
+  assert.deepEqual(strict.candidates.map(item => item.path).sort(), [
+    'figures/c.pdf', 'figures/d.pdf', 'figures/s1.pdf', 'notes.docx', 'sections/old.tex',
+  ])
+  assert.ok(strict.protected.some(item => item.path === 'supp.tex' && item.reason === 'standalone-document'))
+})
+
+test('prune plan reports macro arguments as unresolved and missing files as missing', async () => {
+  const docs = { ...FILE_PROJECT_DOCS, 'main.tex': '\\newcommand{\\fig}[1]{\\includegraphics{figures/#1}}\\input{nothere}' }
+  const plan = await buildPrunePlan(treeOf(fileProject()), 'dmain', {}, async docPath => docs[docPath])
+  assert.deepEqual(plan.unresolved, [{ from: 'main.tex', command: 'includegraphics', target: 'figures/#1' }])
+  assert.deepEqual(plan.missing, [{ from: 'main.tex', command: 'input', target: 'nothere' }])
+})
+
+test('rename accepts a bare name or a same-folder path and verifies the result', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  const result = await renameProjectEntity(client, 'p1', 'figures/a.pdf', 'figure1.pdf', {}, socketFactory)
+  assert.equal(result.path, 'figures/figure1.pdf')
+  assert.equal(result.verified, true)
+  assert.match(result.undo.command, /file rename 'p1' 'figures\/figure1\.pdf' 'a\.pdf'/)
+  const again = await renameProjectEntity(client, 'p1', 'figures/figure1.pdf', 'figures/figure2.pdf', {}, socketFactory)
+  assert.equal(again.path, 'figures/figure2.pdf')
+  assert.deepEqual(mutations(state.calls).map(([, route, body]) => [route, body]), [
+    ['project/p1/file/fa/rename', { name: 'figure1.pdf' }],
+    ['project/p1/file/fa/rename', { name: 'figure2.pdf' }],
+  ])
+})
+
+test('rename refuses other folders, existing targets, and bad names before posting', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  await assert.rejects(renameProjectEntity(client, 'p1', 'figures/a.pdf', 'img/a.pdf', {}, socketFactory), /use `file move`/)
+  await assert.rejects(renameProjectEntity(client, 'p1', 'figures/a.pdf', 'd.pdf', {}, socketFactory), /already exists: figures\/d\.pdf/)
+  await assert.rejects(renameProjectEntity(client, 'p1', 'figures/a.pdf', 'a*.pdf', {}, socketFactory), /Invalid file or folder name/)
+  await assert.rejects(renameProjectEntity(client, 'p1', 'figures/none.pdf', 'b.pdf', {}, socketFactory), /does not exist/)
+  assert.deepEqual(mutations(state.calls), [])
+  const same = await renameProjectEntity(client, 'p1', 'figures/a.pdf', 'a.pdf', {}, socketFactory)
+  assert.equal(same.changed, false)
+})
+
+test('rename labels history only when asked and fails loudly if Overleaf ignores it', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  const result = await renameProjectEntity(client, 'p1', 'refs.bib', 'main.bib', { 'checkpoint-comment': 'before rename' }, socketFactory)
+  assert.equal(result.checkpoint.version, 10)
+  assert.deepEqual(mutations(state.calls).map(([, route]) => route), ['project/p1/labels', 'project/p1/doc/dbib/rename'])
+  const ignored = fakeFileServer({ ignoreRename: true })
+  await assert.rejects(
+    renameProjectEntity(ignored.client, 'p1', 'refs.bib', 'main.bib', {}, ignored.socketFactory),
+    /Rename was not applied: Overleaf reports refs\.bib/
+  )
+})
+
+test('delete removes every listed path after one checkpoint and verifies them', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  const result = await deleteProjectEntities(client, 'p1', ['figures/c.pdf', 'figures/d.pdf'], { yes: true }, socketFactory)
+  assert.deepEqual(result.deleted.map(item => item.path), ['figures/c.pdf', 'figures/d.pdf'])
+  assert.equal(result.verified, true)
+  assert.deepEqual(result.restore.map(item => item.path), ['figures/c.pdf', 'figures/d.pdf'])
+  assert.deepEqual(mutations(state.calls).map(([method, route]) => `${method} ${route}`), [
+    'POST project/p1/labels',
+    'DELETE project/p1/file/fc',
+    'DELETE project/p1/file/fd',
+  ])
+})
+
+test('delete validates every path before deleting anything', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  await assert.rejects(deleteProjectEntities(client, 'p1', ['figures/c.pdf', 'figures/zzz.pdf'], { yes: true }, socketFactory), /does not exist/)
+  await assert.rejects(deleteProjectEntities(client, 'p1', ['main.tex'], { yes: true }, socketFactory), /main document/)
+  await assert.rejects(deleteProjectEntities(client, 'p1', ['sections'], { yes: true }, socketFactory), /non-empty folder .*--recursive/)
+  await assert.rejects(deleteProjectEntities(client, 'p1', ['figures/c.pdf'], {}, socketFactory), /requires --yes/)
+  await assert.rejects(deleteProjectEntities(client, 'p1', [], { yes: true }, socketFactory), /at least one/)
+  assert.deepEqual(mutations(state.calls), [])
+  const dry = await deleteProjectEntities(client, 'p1', ['sections', 'sections/old.tex'], { 'dry-run': true, recursive: true }, socketFactory)
+  assert.deepEqual(dry.wouldDelete, [{
+    path: 'sections',
+    entityId: 'fsec',
+    entityType: 'folder',
+    contains: ['sections/intro.tex', 'sections/detail.tex', 'sections/old.tex'],
+  }])
+  assert.deepEqual(mutations(state.calls), [])
+})
+
+test('delete reports partial progress and a failed verification', async () => {
+  const failing = fakeFileServer({ failDeleteOf: 'fd' })
+  await assert.rejects(
+    deleteProjectEntities(failing.client, 'p1', ['figures/c.pdf', 'figures/d.pdf'], { yes: true }, failing.socketFactory),
+    error => /Deleting figures\/d\.pdf failed/.test(error.message)
+      && error.details.deleted.join() === 'figures/c.pdf'
+      && error.details.remaining.join() === 'figures/d.pdf'
+      && error.details.checkpoint.version === 10
+  )
+  const ignored = fakeFileServer({ ignoreDelete: true })
+  await assert.rejects(
+    deleteProjectEntities(ignored.client, 'p1', ['figures/c.pdf'], { yes: true }, ignored.socketFactory),
+    /still lists deleted entities: figures\/c\.pdf/
+  )
+})
+
+test('prune is a dry run unless --yes and deletes only --only matches', async () => {
+  const { state, client, socketFactory } = fakeFileServer()
+  const dry = await pruneProjectFiles(client, 'p1', {}, socketFactory)
+  assert.equal(dry.dryRun, true)
+  assert.deepEqual(dry.candidates.map(item => item.path), ['figures/d.pdf', 'sections/old.tex', 'notes.docx'])
+  assert.deepEqual(mutations(state.calls), [])
+  await assert.rejects(pruneProjectFiles(client, 'p1', { yes: true }, socketFactory), /requires at least one --only/)
+  assert.deepEqual(mutations(state.calls), [])
+  const result = await pruneProjectFiles(client, 'p1', { yes: true, only: 'figures/*' }, socketFactory)
+  assert.deepEqual(result.deleted.map(item => item.path), ['figures/d.pdf'])
+  assert.deepEqual(mutations(state.calls).map(([method, route]) => `${method} ${route}`), [
+    'POST project/p1/labels',
+    'DELETE project/p1/file/fd',
+  ])
+})
+
+test('prune refuses to delete while macro references are unresolved', async () => {
+  const docs = { ...FILE_PROJECT_DOCS, 'main.tex': '\\includegraphics{figures/\\name}' }
+  const { state, client, socketFactory } = fakeFileServer({ docs })
+  await assert.rejects(pruneProjectFiles(client, 'p1', { yes: true, only: 'figures/*' }, socketFactory), /--allow-unresolved/)
+  assert.deepEqual(mutations(state.calls), [])
+  const forced = await pruneProjectFiles(client, 'p1', { yes: true, only: 'figures/*', 'allow-unresolved': true }, socketFactory)
+  assert.ok(forced.deleted.length > 0)
+})

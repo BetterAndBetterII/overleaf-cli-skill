@@ -51,6 +51,8 @@ Record the returned version. Do not infer a version from timestamps.
 | Touches overlapping comment ranges | Stop and split or obtain a reviewer decision | Moving one thread could change another thread's intended quote. |
 | Adds a new binary | `file upload` to a new path | Existing-path upload is rejected. |
 | Replaces an existing document or binary by upload | Do not use | Delete/recreate semantics can change entity IDs and review metadata. |
+| Renames a figure or other file | `file rename`, then `file write` the documents that reference it | Rename keeps the entity ID; the CLI does not rewrite references. |
+| Removes files no document uses | `file prune` dry run, review, then `--only GLOB --yes` | Labels history first; never deletes roots, the main document, or standalone documents. |
 
 Prepare the complete target by copying the freshly pulled remote base and
 applying only the intended changes. Do not start from an existing repository
